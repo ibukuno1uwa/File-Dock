@@ -1,0 +1,18 @@
+frontend/node_modules/
+frontend/dist/
+
+# Local editor settings
+.vscode/
+
+# Local environment files and AWS configuration
+.env
+.env.*
+!.env.example
+.aws/
+
+# Private keys and keystores
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks

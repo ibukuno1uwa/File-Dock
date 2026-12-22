@@ -2,7 +2,8 @@ import React, { useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import './styles.css';
 
-const uploadEndpoint = import.meta.env.VITE_UPLOAD_URL || '/api/files/fileUpload';
+const uploadUrlEndpoint = '/api/files/upload-url';
+const maxFileSize = 10 * 1024 * 1024;
 
 function UploadForm() {
   const picker = useRef(null);
@@ -18,14 +19,18 @@ function UploadForm() {
     setMessage('');
   }
 
-  function upload(event) {
+  async function upload(event) {
     event.preventDefault();
     if (!file || uploading) return;
 
-    const form = new FormData();
-    form.append('File', file);
-    const request = new XMLHttpRequest();
-    request.open('POST', uploadEndpoint);
+    if (file.size === 0) {
+      setMessage('This file is empty.');
+      return;
+    }
+    if (file.size > maxFileSize) {
+      setMessage('File must be 10MB or less.');
+      return;
+    }
 
     setUploading(true);
     setProgress(null);
@@ -37,6 +42,29 @@ function UploadForm() {
       setMessage(result);
     }
 
+    // Must match the type the URL was signed for, or S3 rejects the upload.
+    const contentType = file.type || 'application/octet-stream';
+    let url;
+    try {
+      const response = await fetch(uploadUrlEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileName: file.name, contentType, size: file.size }),
+      });
+      if (!response.ok) {
+        finish(`Could not start the upload (HTTP ${response.status}).`);
+        return;
+      }
+      ({ url } = await response.json());
+    } catch {
+      finish('Could not reach the server.');
+      return;
+    }
+
+    // Send the file straight to S3. XMLHttpRequest is used because fetch has no upload progress.
+    const request = new XMLHttpRequest();
+    request.open('PUT', url);
+    request.setRequestHeader('Content-Type', contentType);
     request.upload.onprogress = (event) => {
       if (event.lengthComputable) setProgress(Math.round(event.loaded / event.total * 100));
     };
@@ -45,8 +73,8 @@ function UploadForm() {
         ? 'Upload complete.'
         : `Upload failed (HTTP ${request.status}).`);
     };
-    request.onerror = () => finish('Could not reach the upload server.');
-    request.send(form);
+    request.onerror = () => finish('Could not upload to storage. Check your connection and the bucket CORS settings.');
+    request.send(file);
   }
 
   return (

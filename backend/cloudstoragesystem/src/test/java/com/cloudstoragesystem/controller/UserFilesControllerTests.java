@@ -6,16 +6,22 @@ import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.time.Instant;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -25,6 +31,7 @@ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
 import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
 import software.amazon.awssdk.services.s3.model.S3Object;
@@ -118,6 +125,25 @@ class UserFilesControllerTests {
     void refusesDownloadsOutsideUploads() throws Exception {
         mvc.perform(get("/files/download-url").param("key", "private/keys.txt")).andExpect(status().isBadRequest());
         mvc.perform(get("/files/download-url").param("key", "uploads/")).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void deletesOnlyTheRequestedFile() throws Exception {
+        mvc.perform(delete("/files").param("key", "uploads/1/old.txt")).andExpect(status().isNoContent());
+
+        @SuppressWarnings("unchecked")
+        ArgumentCaptor<Consumer<DeleteObjectRequest.Builder>> captor = ArgumentCaptor.forClass(Consumer.class);
+        verify(s3).deleteObject(captor.capture());
+        DeleteObjectRequest request = DeleteObjectRequest.builder().applyMutation(captor.getValue()).build();
+        assertEquals("test-bucket", request.bucket());
+        assertEquals("uploads/1/old.txt", request.key());
+    }
+
+    @Test
+    void refusesDeletesOutsideUploads() throws Exception {
+        mvc.perform(delete("/files").param("key", "private/keys.txt")).andExpect(status().isBadRequest());
+        mvc.perform(delete("/files").param("key", "uploads/")).andExpect(status().isBadRequest());
+        verifyNoInteractions(s3);
     }
 
     @Test

@@ -18,12 +18,12 @@ function UploadForm({ onUploaded }) {
   const [file, setFile] = useState(null);
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
-  const [progress, setProgress] = useState(null);
+  const [progress, setProgress] = useState(0);
   const [message, setMessage] = useState('');
 
   function chooseFile(nextFile) {
     setFile(nextFile);
-    setProgress(null);
+    setProgress(0);
     setMessage('');
   }
 
@@ -41,13 +41,13 @@ function UploadForm({ onUploaded }) {
     }
 
     setUploading(true);
-    setProgress(null);
+    setProgress(0);
     setMessage('');
 
-    function finish(result) {
+    function fail(reason) {
       setUploading(false);
-      setProgress(null);
-      setMessage(result);
+      setProgress(0);
+      setMessage(reason);
     }
 
     // Must match the type the URL was signed for, or S3 rejects the upload.
@@ -60,12 +60,12 @@ function UploadForm({ onUploaded }) {
         body: JSON.stringify({ fileName: file.name, contentType, size: file.size }),
       });
       if (!response.ok) {
-        finish(`Could not start the upload (HTTP ${response.status}).`);
+        fail(`Could not start the upload (HTTP ${response.status}).`);
         return;
       }
       ({ url } = await response.json());
     } catch {
-      finish('Could not reach the server.');
+      fail('Could not reach the server.');
       return;
     }
 
@@ -76,14 +76,23 @@ function UploadForm({ onUploaded }) {
     request.upload.onprogress = (event) => {
       if (event.lengthComputable) setProgress(Math.round(event.loaded / event.total * 100));
     };
-    request.onload = () => {
-      const uploaded = request.status >= 200 && request.status < 300;
-      finish(uploaded ? 'Upload complete.' : `Upload failed (HTTP ${request.status}).`);
-      if (uploaded) onUploaded();
+    request.onload = async () => {
+      if (request.status < 200 || request.status >= 300) {
+        fail(`Upload failed (HTTP ${request.status}).`);
+        return;
+      }
+      setProgress(100);
+      // Wait for the refreshed list so the file appears there before it leaves the box.
+      await onUploaded();
+      setFile(null);
+      setUploading(false);
+      setMessage(`${file.name} uploaded.`);
     };
-    request.onerror = () => finish('Could not upload to storage. Check your connection and the bucket CORS settings.');
+    request.onerror = () => fail('Could not upload to storage. Check your connection and the bucket CORS settings.');
     request.send(file);
   }
+
+  const uploadLabel = progress === 100 ? 'Finishing…' : `Uploading… ${progress}%`;
 
   return (
     <form onSubmit={upload}>
@@ -121,16 +130,47 @@ function UploadForm({ onUploaded }) {
         </button>
       </div>
       <button className="upload" disabled={!file || uploading} type="submit">
-        {uploading ? 'Uploading…' : 'Upload file'}
+        {uploading ? uploadLabel : 'Upload file'}
       </button>
-      {uploading && <progress aria-label="Upload progress" max="100" value={progress ?? undefined} />}
+      <div
+        className={uploading ? 'progress active' : 'progress'}
+        role="progressbar"
+        aria-label="Upload progress"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        aria-valuenow={progress}
+        aria-hidden={!uploading}
+      >
+        {/* No transition at 0, so a new upload does not animate backwards. */}
+        <div style={{ transform: `scaleX(${progress / 100})`, transition: progress === 0 ? 'none' : undefined }} />
+      </div>
       <div className="status" role="status">{message}</div>
     </form>
   );
 }
 
-function FileList({ files, error }) {
+function FileList({ files, error, onDeleted }) {
   const [message, setMessage] = useState('');
+  const [confirmingKey, setConfirmingKey] = useState(null);
+  const [deletingKey, setDeletingKey] = useState(null);
+
+  async function remove(file) {
+    setMessage('');
+    setDeletingKey(file.key);
+    try {
+      const response = await fetch(`${filesEndpoint}?key=${encodeURIComponent(file.key)}`, { method: 'DELETE' });
+      if (response.ok) {
+        await onDeleted();
+        setMessage(`${file.name} deleted.`);
+      } else {
+        setMessage(`Could not delete ${file.name} (HTTP ${response.status}).`);
+      }
+    } catch {
+      setMessage('Could not reach the server.');
+    }
+    setDeletingKey(null);
+    setConfirmingKey(null);
+  }
 
   async function download(file) {
     setMessage('');
@@ -152,7 +192,11 @@ function FileList({ files, error }) {
     <section className="files">
       <h2>Your files</h2>
       {error && <p role="alert">{error}</p>}
-      {!files && !error && <p>Loading…</p>}
+      {!files && !error && (
+        <div className="skeleton" role="status" aria-label="Loading files">
+          <div /><div /><div />
+        </div>
+      )}
       {files?.length === 0 && <p>No files yet.</p>}
       {files?.length > 0 && (
         <ul>
@@ -162,9 +206,30 @@ function FileList({ files, error }) {
                 <strong>{file.name}</strong>
                 <small>{formatSize(file.size)} · {new Date(file.uploadedAt).toLocaleString()}</small>
               </div>
-              <button type="button" aria-label={`Download ${file.name}`} onClick={() => download(file)}>
-                Download
-              </button>
+              {confirmingKey === file.key ? (
+                <div className="actions" role="group" aria-label={`Delete ${file.name}?`}>
+                  <button type="button" autoFocus disabled={deletingKey !== null} onClick={() => setConfirmingKey(null)}>
+                    Cancel
+                  </button>
+                  <button type="button" className="danger" disabled={deletingKey !== null} onClick={() => remove(file)}>
+                    {deletingKey === file.key ? 'Deleting…' : 'Yes, delete'}
+                  </button>
+                </div>
+              ) : (
+                <div className="actions">
+                  <button type="button" aria-label={`Download ${file.name}`} onClick={() => download(file)}>
+                    Download
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete ${file.name}`}
+                    disabled={deletingKey !== null}
+                    onClick={() => setConfirmingKey(file.key)}
+                  >
+                    Delete
+                  </button>
+                </div>
+              )}
             </li>
           ))}
         </ul>
@@ -200,7 +265,7 @@ function App() {
     <main>
       <header>Cloud File Storage</header>
       <UploadForm onUploaded={loadFiles} />
-      <FileList files={files} error={error} />
+      <FileList files={files} error={error} onDeleted={loadFiles} />
     </main>
   );
 }

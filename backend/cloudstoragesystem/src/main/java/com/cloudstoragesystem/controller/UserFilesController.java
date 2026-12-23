@@ -12,11 +12,13 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
@@ -117,9 +119,7 @@ public class UserFilesController {
     // Returns a short-lived URL the browser uses to download the file straight from S3.
     @GetMapping(value = "/download-url", produces = MediaType.APPLICATION_JSON_VALUE)
     public DownloadUrlResponse createDownloadUrl(@RequestParam("key") String key) {
-        if (!key.startsWith(UPLOAD_PREFIX) || key.endsWith("/")) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown file");
-        }
+        requireUploadedFileKey(key);
 
         // "attachment" makes the browser save the file instead of opening it.
         String disposition = ContentDisposition.attachment()
@@ -135,6 +135,21 @@ public class UserFilesController {
                 .responseContentDisposition(disposition)));
 
         return new DownloadUrlResponse(presigned.url().toString());
+    }
+
+    // S3 also reports success when the file is already gone, so repeating a delete is harmless.
+    @DeleteMapping
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void deleteFile(@RequestParam("key") String key) {
+        requireUploadedFileKey(key);
+        s3.deleteObject(delete -> delete.bucket(bucketName).key(key));
+    }
+
+    // Keeps callers from reaching anything in the bucket outside the uploads folder.
+    private static void requireUploadedFileKey(String key) {
+        if (!key.startsWith(UPLOAD_PREFIX) || key.endsWith("/")) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown file");
+        }
     }
 
     private static String toFileName(String key) {

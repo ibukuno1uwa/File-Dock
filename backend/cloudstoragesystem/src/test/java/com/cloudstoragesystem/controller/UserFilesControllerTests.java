@@ -6,10 +6,12 @@ import static org.hamcrest.Matchers.matchesPattern;
 import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
@@ -17,6 +19,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.AfterEach;
@@ -27,27 +31,29 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import com.cloudstoragesystem.data.FileRecord;
+import com.cloudstoragesystem.data.FileRepository;
+
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
-import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
-import software.amazon.awssdk.services.s3.model.ListObjectsV2Response;
-import software.amazon.awssdk.services.s3.model.S3Object;
-import software.amazon.awssdk.services.s3.paginators.ListObjectsV2Iterable;
+import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 // Signing happens locally, so fake credentials are enough and nothing is sent to AWS.
 class UserFilesControllerTests {
 
     private final S3Client s3 = mock(S3Client.class);
+    private final FileRepository files = mock(FileRepository.class);
     private final S3Presigner presigner = S3Presigner.builder()
         .region(Region.EU_NORTH_1)
         .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")))
         .build();
     private final MockMvc mvc = MockMvcBuilders
-        .standaloneSetup(new UserFilesController(s3, presigner, "test-bucket"))
+        .standaloneSetup(new UserFilesController(s3, presigner, files, "test-bucket"))
         .build();
 
     @AfterEach
@@ -71,6 +77,13 @@ class UserFilesControllerTests {
                 // Exactly the headers a browser sends; any extra one would break the upload.
                 containsString("X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost&"),
                 not(containsString("checksum")))));
+
+        ArgumentCaptor<FileRecord> saved = ArgumentCaptor.forClass(FileRecord.class);
+        verify(files).save(saved.capture());
+        assertEquals("my photo.png", saved.getValue().getName());
+        assertEquals("image/png", saved.getValue().getContentType());
+        assertEquals(1234, saved.getValue().getSize());
+        assertFalse(saved.getValue().isUploaded());
     }
 
     @Test
@@ -86,33 +99,55 @@ class UserFilesControllerTests {
         requestUrl("a.bin", "application/octet-stream", 10L * 1024 * 1024 + 1).andExpect(status().isContentTooLarge());
     }
 
-    private static S3Object object(String key, long size, String uploadedAt) {
-        return S3Object.builder().key(key).size(size).lastModified(Instant.parse(uploadedAt)).build();
+    private FileRecord existingFile(String key, String name, String uploadedAt) {
+        FileRecord file = new FileRecord(key, name, "text/plain", 7);
+        if (uploadedAt != null) file.markUploaded(Instant.parse(uploadedAt));
+        when(files.findByS3Key(key)).thenReturn(Optional.of(file));
+        return file;
     }
 
     @Test
-    void listsFilesFromEveryPageNewestFirst() throws Exception {
-        when(s3.listObjectsV2Paginator(any(ListObjectsV2Request.class)))
-            .thenAnswer(call -> new ListObjectsV2Iterable(s3, call.getArgument(0)));
-        when(s3.listObjectsV2(any(ListObjectsV2Request.class))).thenReturn(
-            ListObjectsV2Response.builder().isTruncated(true).nextContinuationToken("next").contents(
-                object("uploads/", 0, "2026-01-01T00:00:00Z"),
-                object("uploads/1/old.txt", 5, "2026-01-02T00:00:00Z")).build(),
-            ListObjectsV2Response.builder().isTruncated(false).contents(
-                object("uploads/2/new.txt", 7, "2026-01-03T00:00:00Z")).build());
+    void listsFilesFromTheDatabase() throws Exception {
+        FileRecord file = existingFile("uploads/2/my_file.txt", "my file.txt", "2026-01-03T00:00:00Z");
+        when(files.findByUploadedAtIsNotNullOrderByUploadedAtDesc()).thenReturn(List.of(file));
 
         mvc.perform(get("/files"))
             .andExpect(status().isOk())
-            .andExpect(jsonPath("$.length()").value(2))
-            .andExpect(jsonPath("$[0].name").value("new.txt"))
-            .andExpect(jsonPath("$[0].key").value("uploads/2/new.txt"))
+            .andExpect(jsonPath("$.length()").value(1))
+            .andExpect(jsonPath("$[0].name").value("my file.txt"))
+            .andExpect(jsonPath("$[0].key").value("uploads/2/my_file.txt"))
             .andExpect(jsonPath("$[0].size").value(7))
-            .andExpect(jsonPath("$[0].uploadedAt").value("2026-01-03T00:00:00Z"))
-            .andExpect(jsonPath("$[1].name").value("old.txt"));
+            .andExpect(jsonPath("$[0].uploadedAt").value("2026-01-03T00:00:00Z"));
+        verifyNoInteractions(s3);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void completesUploadOnceFileIsInS3() throws Exception {
+        FileRecord file = existingFile("uploads/1/a.txt", "a.txt", null);
+        when(s3.headObject(any(Consumer.class))).thenReturn(
+            HeadObjectResponse.builder().lastModified(Instant.parse("2026-01-03T00:00:00Z")).build());
+
+        mvc.perform(post("/files/complete").param("key", "uploads/1/a.txt"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.uploadedAt").value("2026-01-03T00:00:00Z"));
+        verify(files).save(file);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void doesNotCompleteUploadMissingFromS3() throws Exception {
+        existingFile("uploads/1/a.txt", "a.txt", null);
+        when(s3.headObject(any(Consumer.class))).thenThrow(NoSuchKeyException.builder().statusCode(404).build());
+
+        mvc.perform(post("/files/complete").param("key", "uploads/1/a.txt")).andExpect(status().isConflict());
+        mvc.perform(post("/files/complete").param("key", "uploads/unknown")).andExpect(status().isNotFound());
+        verify(files, never()).save(any());
     }
 
     @Test
     void returnsDownloadUrlThatSavesTheFile() throws Exception {
+        existingFile("uploads/1/report.pdf", "report.pdf", "2026-01-03T00:00:00Z");
         mvc.perform(get("/files/download-url").param("key", "uploads/1/report.pdf"))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.url").value(allOf(
@@ -122,13 +157,15 @@ class UserFilesControllerTests {
     }
 
     @Test
-    void refusesDownloadsOutsideUploads() throws Exception {
-        mvc.perform(get("/files/download-url").param("key", "private/keys.txt")).andExpect(status().isBadRequest());
-        mvc.perform(get("/files/download-url").param("key", "uploads/")).andExpect(status().isBadRequest());
+    void refusesDownloadsOfUnknownOrUnfinishedFiles() throws Exception {
+        existingFile("uploads/1/pending.txt", "pending.txt", null);
+        mvc.perform(get("/files/download-url").param("key", "private/keys.txt")).andExpect(status().isNotFound());
+        mvc.perform(get("/files/download-url").param("key", "uploads/1/pending.txt")).andExpect(status().isNotFound());
     }
 
     @Test
     void deletesOnlyTheRequestedFile() throws Exception {
+        existingFile("uploads/1/old.txt", "old.txt", "2026-01-03T00:00:00Z");
         mvc.perform(delete("/files").param("key", "uploads/1/old.txt")).andExpect(status().isNoContent());
 
         @SuppressWarnings("unchecked")
@@ -137,12 +174,12 @@ class UserFilesControllerTests {
         DeleteObjectRequest request = DeleteObjectRequest.builder().applyMutation(captor.getValue()).build();
         assertEquals("test-bucket", request.bucket());
         assertEquals("uploads/1/old.txt", request.key());
+        verify(files).deleteByS3Key("uploads/1/old.txt");
     }
 
     @Test
-    void refusesDeletesOutsideUploads() throws Exception {
-        mvc.perform(delete("/files").param("key", "private/keys.txt")).andExpect(status().isBadRequest());
-        mvc.perform(delete("/files").param("key", "uploads/")).andExpect(status().isBadRequest());
+    void deletingUnknownFileNeverTouchesS3() throws Exception {
+        mvc.perform(delete("/files").param("key", "private/keys.txt")).andExpect(status().isNoContent());
         verifyNoInteractions(s3);
     }
 
@@ -151,5 +188,7 @@ class UserFilesControllerTests {
         requestUrl("a.txt", "text/plain", 0).andExpect(status().isBadRequest());
         requestUrl("", "text/plain", 10).andExpect(status().isBadRequest());
         requestUrl("a.txt", "", 10).andExpect(status().isBadRequest());
+        requestUrl("a".repeat(256), "text/plain", 10).andExpect(status().isBadRequest());
+        verifyNoInteractions(files);
     }
 }

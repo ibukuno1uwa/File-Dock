@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import './styles.css';
 
 const uploadUrlEndpoint = '/api/files/upload-url';
+const completeEndpoint = '/api/files/complete';
 const filesEndpoint = '/api/files';
 const downloadUrlEndpoint = '/api/files/download-url';
 const maxFileSize = 10 * 1024 * 1024;
@@ -53,6 +54,7 @@ function UploadForm({ onUploaded }) {
     // Must match the type the URL was signed for, or S3 rejects the upload.
     const contentType = file.type || 'application/octet-stream';
     let url;
+    let key;
     try {
       const response = await fetch(uploadUrlEndpoint, {
         method: 'POST',
@@ -63,7 +65,7 @@ function UploadForm({ onUploaded }) {
         fail(`Could not start the upload (HTTP ${response.status}).`);
         return;
       }
-      ({ url } = await response.json());
+      ({ url, key } = await response.json());
     } catch {
       fail('Could not reach the server.');
       return;
@@ -82,6 +84,17 @@ function UploadForm({ onUploaded }) {
         return;
       }
       setProgress(100);
+      // The file only appears in the list once the server has confirmed it is in S3.
+      try {
+        const response = await fetch(`${completeEndpoint}?key=${encodeURIComponent(key)}`, { method: 'POST' });
+        if (!response.ok) {
+          fail(`Could not finish the upload (HTTP ${response.status}). Please try again.`);
+          return;
+        }
+      } catch {
+        fail('Could not reach the server to finish the upload. Please try again.');
+        return;
+      }
       // Wait for the refreshed list so the file appears there before it leaves the box.
       await onUploaded();
       setFile(null);

@@ -4,7 +4,6 @@ package com.cloudstoragesystem.controller;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Comparator;
 import java.util.List;
 import java.util.UUID;
 
@@ -28,9 +27,12 @@ import com.cloudstoragesystem.beans.FileInfo;
 import com.cloudstoragesystem.beans.StoredFile;
 import com.cloudstoragesystem.beans.UploadUrlRequest;
 import com.cloudstoragesystem.beans.UploadUrlResponse;
+import com.cloudstoragesystem.data.FileRecord;
+import com.cloudstoragesystem.data.FileRepository;
 
 import software.amazon.awssdk.services.s3.S3Client;
-import software.amazon.awssdk.services.s3.model.ListObjectsV2Request;
+import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import software.amazon.awssdk.services.s3.presigner.model.PresignedGetObjectRequest;
 import software.amazon.awssdk.services.s3.presigner.model.PresignedPutObjectRequest;
@@ -41,17 +43,22 @@ import software.amazon.awssdk.services.s3.presigner.model.PresignedPutObjectRequ
 public class UserFilesController {
 
     private static final long MAX_FILE_SIZE = 10L * 1024 * 1024;
-    private static final int MAX_FILE_NAME_LENGTH = 200;
+    private static final int MAX_KEY_NAME_LENGTH = 200;
+    // Matches the column sizes in the files table.
+    private static final int MAX_TEXT_LENGTH = 255;
     private static final Duration URL_LIFETIME = Duration.ofMinutes(5);
     private static final String UPLOAD_PREFIX = "uploads/";
 
     private final S3Client s3;
     private final S3Presigner presigner;
+    private final FileRepository files;
     private final String bucketName;
 
-    public UserFilesController(S3Client s3, S3Presigner presigner, @Value("${aws.s3.bucket}") String bucketName) {
+    public UserFilesController(S3Client s3, S3Presigner presigner, FileRepository files,
+            @Value("${aws.s3.bucket}") String bucketName) {
         this.s3 = s3;
         this.presigner = presigner;
+        this.files = files;
         this.bucketName = bucketName;
     }
 
@@ -77,6 +84,9 @@ public class UserFilesController {
                 || request.contentType() == null || request.contentType().isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File name and content type are required");
         }
+        if (request.fileName().length() > MAX_TEXT_LENGTH || request.contentType().length() > MAX_TEXT_LENGTH) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File name or content type is too long");
+        }
         if (request.size() <= 0) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File is empty");
         }
@@ -96,34 +106,41 @@ public class UserFilesController {
                 .contentType(request.contentType())
                 .contentLength(request.size())));
 
+        // Hidden from the list until completeUpload confirms the file reached S3.
+        files.save(new FileRecord(key, request.fileName(), request.contentType(), request.size()));
+
         return new UploadUrlResponse(presigned.url().toString(), key);
+    }
+
+    // Called by the browser after its upload to S3 succeeds. Safe to repeat.
+    @PostMapping(value = "/complete", produces = MediaType.APPLICATION_JSON_VALUE)
+    public StoredFile completeUpload(@RequestParam("key") String key) {
+        FileRecord file = files.findByS3Key(key).orElseThrow(UserFilesController::fileNotFound);
+        if (!file.isUploaded()) {
+            file.markUploaded(findUploadInS3(key).lastModified());
+            files.save(file);
+        }
+        return toStoredFile(file);
     }
 
     // Lists every uploaded file, newest first.
     @GetMapping(produces = MediaType.APPLICATION_JSON_VALUE)
     public List<StoredFile> listFiles() {
-        ListObjectsV2Request request = ListObjectsV2Request.builder()
-            .bucket(bucketName)
-            .prefix(UPLOAD_PREFIX)
-            .build();
-
-        // S3 returns at most 1000 objects per response; the paginator fetches the rest.
-        return s3.listObjectsV2Paginator(request).contents().stream()
-            // The S3 console creates empty "folder" objects whose keys end in a slash.
-            .filter(object -> !object.key().endsWith("/"))
-            .map(object -> new StoredFile(object.key(), toFileName(object.key()), object.size(), object.lastModified()))
-            .sorted(Comparator.comparing(StoredFile::uploadedAt).reversed())
+        return files.findByUploadedAtIsNotNullOrderByUploadedAtDesc().stream()
+            .map(UserFilesController::toStoredFile)
             .toList();
     }
 
     // Returns a short-lived URL the browser uses to download the file straight from S3.
     @GetMapping(value = "/download-url", produces = MediaType.APPLICATION_JSON_VALUE)
     public DownloadUrlResponse createDownloadUrl(@RequestParam("key") String key) {
-        requireUploadedFileKey(key);
+        FileRecord file = files.findByS3Key(key)
+            .filter(FileRecord::isUploaded)
+            .orElseThrow(UserFilesController::fileNotFound);
 
         // "attachment" makes the browser save the file instead of opening it.
         String disposition = ContentDisposition.attachment()
-            .filename(toFileName(key), StandardCharsets.UTF_8)
+            .filename(file.getName(), StandardCharsets.UTF_8)
             .build()
             .toString();
 
@@ -137,28 +154,41 @@ public class UserFilesController {
         return new DownloadUrlResponse(presigned.url().toString());
     }
 
-    // S3 also reports success when the file is already gone, so repeating a delete is harmless.
+    // Files that are already gone count as deleted, so repeating a delete is harmless.
     @DeleteMapping
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void deleteFile(@RequestParam("key") String key) {
-        requireUploadedFileKey(key);
+        // Only touch S3 for files the app knows about, never other objects in the bucket.
+        if (files.findByS3Key(key).isEmpty()) {
+            return;
+        }
+        // S3 goes first: if it fails, the file stays in the list and the delete can be retried.
         s3.deleteObject(delete -> delete.bucket(bucketName).key(key));
+        files.deleteByS3Key(key);
     }
 
-    // Keeps callers from reaching anything in the bucket outside the uploads folder.
-    private static void requireUploadedFileKey(String key) {
-        if (!key.startsWith(UPLOAD_PREFIX) || key.endsWith("/")) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Unknown file");
+    private HeadObjectResponse findUploadInS3(String key) {
+        try {
+            return s3.headObject(head -> head.bucket(bucketName).key(key));
+        } catch (S3Exception e) {
+            if (e.statusCode() == HttpStatus.NOT_FOUND.value()) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "The file has not been uploaded yet", e);
+            }
+            throw e;
         }
     }
 
-    private static String toFileName(String key) {
-        return key.substring(key.lastIndexOf('/') + 1);
+    private static ResponseStatusException fileNotFound() {
+        return new ResponseStatusException(HttpStatus.NOT_FOUND, "Unknown file");
+    }
+
+    private static StoredFile toStoredFile(FileRecord file) {
+        return new StoredFile(file.getS3Key(), file.getName(), file.getSize(), file.getUploadedAt());
     }
 
     private static String toSafeFileName(String fileName) {
         String safe = fileName.replaceAll("[^\\p{L}\\p{N}._-]", "_");
         // Trim from the front so the file extension is kept.
-        return safe.substring(Math.max(0, safe.length() - MAX_FILE_NAME_LENGTH));
+        return safe.substring(Math.max(0, safe.length() - MAX_KEY_NAME_LENGTH));
     }
 }

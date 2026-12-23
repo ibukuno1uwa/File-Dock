@@ -9,7 +9,7 @@
 body { margin: 0; }
 main { width: min(100% - 2rem, 36rem); margin: clamp(2rem, 10vh, 8rem) auto; }
 header { color: #a8c2de; font-size: .875rem; font-weight: 700; margin-bottom: 1rem; }
-form { background: #192434; border: 1px solid #34465d; border-radius: 1.25rem; padding: clamp(1rem, 5vw, 2rem); }
+form, .files { background: #192434; border: 1px solid #34465d; border-radius: 1.25rem; padding: clamp(1rem, 5vw, 2rem); }
 h1 { margin: 0 0 1.25rem; font-size: clamp(1.75rem, 6vw, 2.5rem); }
 .drop-zone { border: 2px dashed #54708d; border-radius: .875rem; padding: 2rem 1rem; text-align: center; }
 .drop-zone.dragging { border-color: #79e5cf; background: #203b42; }
@@ -20,4 +20,12 @@ button:focus-visible { outline: 3px solid #a8f4e6; outline-offset: 3px; }
 button:disabled { opacity: .55; cursor: default; }
 .upload { width: 100%; margin-top: 1rem; background: #79e5cf; border-color: #79e5cf; color: #102622; }
 progress { width: 100%; margin-top: 1rem; accent-color: #79e5cf; }
+.files { margin-top: 1.5rem; }
+h2 { margin: 0 0 1rem; font-size: 1.25rem; }
+.files p { margin: 0; color: #c1cfdf; }
+.files ul { list-style: none; margin: 0; padding: 0; }
+.files li { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: .75rem 0; border-top: 1px solid #34465d; }
+.files li div { min-width: 0; }
+.files strong { display: block; overflow-wrap: anywhere; }
+.files small { color: #a8c2de; }
 .status:not(:empty) { margin-top: 1rem; }

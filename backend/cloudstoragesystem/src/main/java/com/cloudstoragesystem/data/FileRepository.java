@@ -13,7 +13,9 @@ public interface FileRepository extends JpaRepository<FileRecord, Long> {
 
     Optional<FileRecord> findByS3Key(String s3Key);
 
-    List<FileRecord> findByUploadedAtIsNotNullOrderByUploadedAtDesc();
+    Optional<FileRecord> findByS3KeyAndOwnerId(String s3Key, Long ownerId);
+
+    List<FileRecord> findByOwnerIdAndUploadedAtIsNotNullOrderByUploadedAtDesc(Long ownerId);
 
     @Transactional
     @Modifying

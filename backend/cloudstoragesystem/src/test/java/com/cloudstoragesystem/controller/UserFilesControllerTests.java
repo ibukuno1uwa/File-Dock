@@ -24,15 +24,22 @@ import java.util.Optional;
 import java.util.function.Consumer;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.http.MediaType;
+import org.springframework.security.authentication.TestingAuthenticationToken;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.web.method.annotation.AuthenticationPrincipalArgumentResolver;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import com.cloudstoragesystem.auth.CurrentUser;
 import com.cloudstoragesystem.data.FileRecord;
 import com.cloudstoragesystem.data.FileRepository;
+import com.cloudstoragesystem.data.UserAccount;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -46,6 +53,8 @@ import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 // Signing happens locally, so fake credentials are enough and nothing is sent to AWS.
 class UserFilesControllerTests {
 
+    private static final Long USER_ID = 42L;
+
     private final S3Client s3 = mock(S3Client.class);
     private final FileRepository files = mock(FileRepository.class);
     private final S3Presigner presigner = S3Presigner.builder()
@@ -54,10 +63,20 @@ class UserFilesControllerTests {
         .build();
     private final MockMvc mvc = MockMvcBuilders
         .standaloneSetup(new UserFilesController(s3, presigner, files, "test-bucket"))
+        .setCustomArgumentResolvers(new AuthenticationPrincipalArgumentResolver())
         .build();
 
+    @BeforeEach
+    void signIn() {
+        UserAccount account = new UserAccount("me@example.com", "hash");
+        ReflectionTestUtils.setField(account, "id", USER_ID);
+        SecurityContextHolder.getContext().setAuthentication(
+            new TestingAuthenticationToken(new CurrentUser(account), null));
+    }
+
     @AfterEach
-    void closePresigner() {
+    void cleanUp() {
+        SecurityContextHolder.clearContext();
         presigner.close();
     }
 
@@ -83,6 +102,7 @@ class UserFilesControllerTests {
         assertEquals("my photo.png", saved.getValue().getName());
         assertEquals("image/png", saved.getValue().getContentType());
         assertEquals(1234, saved.getValue().getSize());
+        assertEquals(USER_ID, saved.getValue().getOwnerId());
         assertFalse(saved.getValue().isUploaded());
     }
 
@@ -100,16 +120,16 @@ class UserFilesControllerTests {
     }
 
     private FileRecord existingFile(String key, String name, String uploadedAt) {
-        FileRecord file = new FileRecord(key, name, "text/plain", 7);
+        FileRecord file = new FileRecord(key, name, "text/plain", 7, USER_ID);
         if (uploadedAt != null) file.markUploaded(Instant.parse(uploadedAt));
-        when(files.findByS3Key(key)).thenReturn(Optional.of(file));
+        when(files.findByS3KeyAndOwnerId(key, USER_ID)).thenReturn(Optional.of(file));
         return file;
     }
 
     @Test
     void listsFilesFromTheDatabase() throws Exception {
         FileRecord file = existingFile("uploads/2/my_file.txt", "my file.txt", "2026-01-03T00:00:00Z");
-        when(files.findByUploadedAtIsNotNullOrderByUploadedAtDesc()).thenReturn(List.of(file));
+        when(files.findByOwnerIdAndUploadedAtIsNotNullOrderByUploadedAtDesc(USER_ID)).thenReturn(List.of(file));
 
         mvc.perform(get("/files"))
             .andExpect(status().isOk())

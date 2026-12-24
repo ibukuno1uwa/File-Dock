@@ -11,6 +11,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ContentDisposition;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
@@ -22,6 +23,7 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 
+import com.cloudstoragesystem.auth.CurrentUser;
 import com.cloudstoragesystem.beans.DownloadUrlResponse;
 import com.cloudstoragesystem.beans.FileInfo;
 import com.cloudstoragesystem.beans.StoredFile;
@@ -79,7 +81,8 @@ public class UserFilesController {
 
     // Returns a short-lived URL the browser uses to PUT the file straight to S3.
     @PostMapping(value = "/upload-url", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
-    public UploadUrlResponse createUploadUrl(@RequestBody UploadUrlRequest request) {
+    public UploadUrlResponse createUploadUrl(@RequestBody UploadUrlRequest request,
+            @AuthenticationPrincipal CurrentUser user) {
         if (request.fileName() == null || request.fileName().isBlank()
                 || request.contentType() == null || request.contentType().isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File name and content type are required");
@@ -107,15 +110,15 @@ public class UserFilesController {
                 .contentLength(request.size())));
 
         // Hidden from the list until completeUpload confirms the file reached S3.
-        files.save(new FileRecord(key, request.fileName(), request.contentType(), request.size()));
+        files.save(new FileRecord(key, request.fileName(), request.contentType(), request.size(), user.getId()));
 
         return new UploadUrlResponse(presigned.url().toString(), key);
     }
 
     // Called by the browser after its upload to S3 succeeds. Safe to repeat.
     @PostMapping(value = "/complete", produces = MediaType.APPLICATION_JSON_VALUE)
-    public StoredFile completeUpload(@RequestParam("key") String key) {
-        FileRecord file = files.findByS3Key(key).orElseThrow(UserFilesController::fileNotFound);
+    public StoredFile completeUpload(@RequestParam("key") String key, @AuthenticationPrincipal CurrentUser user) {
+        FileRecord file = files.findByS3KeyAndOwnerId(key, user.getId()).orElseThrow(UserFilesController::fileNotFound);
         if (!file.isUploaded()) {
             file.markUploaded(findUploadInS3(key).lastModified());
             files.save(file);
@@ -123,18 +126,18 @@ public class UserFilesController {
         return toStoredFile(file);
     }
 
-    // Lists every uploaded file, newest first.
+    // Lists the user's uploaded files, newest first.
     @GetMapping(produces = MediaType.APPLICATION_JSON_VALUE)
-    public List<StoredFile> listFiles() {
-        return files.findByUploadedAtIsNotNullOrderByUploadedAtDesc().stream()
+    public List<StoredFile> listFiles(@AuthenticationPrincipal CurrentUser user) {
+        return files.findByOwnerIdAndUploadedAtIsNotNullOrderByUploadedAtDesc(user.getId()).stream()
             .map(UserFilesController::toStoredFile)
             .toList();
     }
 
     // Returns a short-lived URL the browser uses to download the file straight from S3.
     @GetMapping(value = "/download-url", produces = MediaType.APPLICATION_JSON_VALUE)
-    public DownloadUrlResponse createDownloadUrl(@RequestParam("key") String key) {
-        FileRecord file = files.findByS3Key(key)
+    public DownloadUrlResponse createDownloadUrl(@RequestParam("key") String key, @AuthenticationPrincipal CurrentUser user) {
+        FileRecord file = files.findByS3KeyAndOwnerId(key, user.getId())
             .filter(FileRecord::isUploaded)
             .orElseThrow(UserFilesController::fileNotFound);
 
@@ -157,9 +160,9 @@ public class UserFilesController {
     // Files that are already gone count as deleted, so repeating a delete is harmless.
     @DeleteMapping
     @ResponseStatus(HttpStatus.NO_CONTENT)
-    public void deleteFile(@RequestParam("key") String key) {
-        // Only touch S3 for files the app knows about, never other objects in the bucket.
-        if (files.findByS3Key(key).isEmpty()) {
+    public void deleteFile(@RequestParam("key") String key, @AuthenticationPrincipal CurrentUser user) {
+        // Only touch S3 for the user's own files, never other objects in the bucket.
+        if (files.findByS3KeyAndOwnerId(key, user.getId()).isEmpty()) {
             return;
         }
         // S3 goes first: if it fails, the file stays in the list and the delete can be retried.

@@ -7,6 +7,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -19,11 +20,20 @@ class FileRepositoryTests {
 
     @Autowired
     private FileRepository files;
+    @Autowired
+    private UserRepository users;
 
     private final String prefix = "test/" + UUID.randomUUID() + "/";
 
+    private Long ownerId;
+
+    @BeforeEach
+    void createOwner() {
+        ownerId = users.saveAndFlush(new UserAccount(UUID.randomUUID() + "@example.com", "hash")).getId();
+    }
+
     private void save(String name, String uploadedAt) {
-        FileRecord file = new FileRecord(prefix + name, name, "text/plain", 5);
+        FileRecord file = new FileRecord(prefix + name, name, "text/plain", 5, ownerId);
         if (uploadedAt != null) file.markUploaded(Instant.parse(uploadedAt));
         files.saveAndFlush(file);
     }
@@ -34,8 +44,7 @@ class FileRepositoryTests {
         save("pending.txt", null);
         save("new.txt", "2026-01-02T00:00:00Z");
 
-        List<String> names = files.findByUploadedAtIsNotNullOrderByUploadedAtDesc().stream()
-            .filter(file -> file.getS3Key().startsWith(prefix))
+        List<String> names = files.findByOwnerIdAndUploadedAtIsNotNullOrderByUploadedAtDesc(ownerId).stream()
             .map(FileRecord::getName)
             .toList();
         assertEquals(List.of("new.txt", "old.txt"), names);

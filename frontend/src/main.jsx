@@ -6,12 +6,102 @@ const uploadUrlEndpoint = '/api/files/upload-url';
 const completeEndpoint = '/api/files/complete';
 const filesEndpoint = '/api/files';
 const downloadUrlEndpoint = '/api/files/download-url';
+const meEndpoint = '/api/auth/me';
+const signupEndpoint = '/api/auth/signup';
+const loginEndpoint = '/api/auth/login';
+const logoutEndpoint = '/api/auth/logout';
 const maxFileSize = 10 * 1024 * 1024;
 
 function formatSize(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+// Calls the server with the token that proves the request came from this page.
+async function request(url, options = {}) {
+  const token = document.cookie.match(/(?:^|; )XSRF-TOKEN=([^;]*)/)?.[1];
+  const headers = { ...options.headers };
+  if (token) headers['X-XSRF-TOKEN'] = decodeURIComponent(token);
+  const response = await fetch(url, { ...options, headers });
+  // The session ended, so go back to the login form.
+  if (response.status === 401) window.dispatchEvent(new Event('signed-out'));
+  return response;
+}
+
+function AuthForm({ onSignedIn }) {
+  const [creating, setCreating] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState('');
+
+  async function signIn(email, password) {
+    if (creating) {
+      const response = await request(signupEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      if (response.status === 409) return 'An account with this email already exists.';
+      if (response.status === 400) return 'Enter a valid email and a password of 8 to 72 characters.';
+      if (!response.ok) return `Could not create the account (HTTP ${response.status}).`;
+    }
+    const response = await request(loginEndpoint, { method: 'POST', body: new URLSearchParams({ email, password }) });
+    if (response.status === 401) return 'Wrong email or password.';
+    if (!response.ok) return `Could not log in (HTTP ${response.status}).`;
+    await onSignedIn();
+    return '';
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    if (busy) return;
+    const { email, password } = Object.fromEntries(new FormData(event.currentTarget));
+    setBusy(true);
+    setMessage('');
+    try {
+      setMessage(await signIn(email, password));
+    } catch {
+      setMessage('Could not reach the server.');
+    }
+    setBusy(false);
+  }
+
+  return (
+    <form onSubmit={submit}>
+      <h1>{creating ? 'Create account' : 'Log in'}</h1>
+      <label>
+        Email
+        <input name="email" type="email" autoComplete="username" maxLength="254" required />
+      </label>
+      <label>
+        Password
+        <input
+          name="password"
+          type="password"
+          autoComplete={creating ? 'new-password' : 'current-password'}
+          minLength={creating ? 8 : undefined}
+          maxLength="72"
+          required
+        />
+        {creating && <small>At least 8 characters</small>}
+      </label>
+      <button className="upload" disabled={busy} type="submit">
+        {busy ? 'Please wait…' : creating ? 'Create account' : 'Log in'}
+      </button>
+      <div className="status" role="status">{message}</div>
+      <button
+        type="button"
+        className="link"
+        disabled={busy}
+        onClick={() => {
+          setCreating(!creating);
+          setMessage('');
+        }}
+      >
+        {creating ? 'Already have an account? Log in' : 'New here? Create an account'}
+      </button>
+    </form>
+  );
 }
 
 function UploadForm({ onUploaded }) {
@@ -56,7 +146,7 @@ function UploadForm({ onUploaded }) {
     let url;
     let key;
     try {
-      const response = await fetch(uploadUrlEndpoint, {
+      const response = await request(uploadUrlEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ fileName: file.name, contentType, size: file.size }),
@@ -72,21 +162,21 @@ function UploadForm({ onUploaded }) {
     }
 
     // Send the file straight to S3. XMLHttpRequest is used because fetch has no upload progress.
-    const request = new XMLHttpRequest();
-    request.open('PUT', url);
-    request.setRequestHeader('Content-Type', contentType);
-    request.upload.onprogress = (event) => {
+    const s3Request = new XMLHttpRequest();
+    s3Request.open('PUT', url);
+    s3Request.setRequestHeader('Content-Type', contentType);
+    s3Request.upload.onprogress = (event) => {
       if (event.lengthComputable) setProgress(Math.round(event.loaded / event.total * 100));
     };
-    request.onload = async () => {
-      if (request.status < 200 || request.status >= 300) {
-        fail(`Upload failed (HTTP ${request.status}).`);
+    s3Request.onload = async () => {
+      if (s3Request.status < 200 || s3Request.status >= 300) {
+        fail(`Upload failed (HTTP ${s3Request.status}).`);
         return;
       }
       setProgress(100);
       // The file only appears in the list once the server has confirmed it is in S3.
       try {
-        const response = await fetch(`${completeEndpoint}?key=${encodeURIComponent(key)}`, { method: 'POST' });
+        const response = await request(`${completeEndpoint}?key=${encodeURIComponent(key)}`, { method: 'POST' });
         if (!response.ok) {
           fail(`Could not finish the upload (HTTP ${response.status}). Please try again.`);
           return;
@@ -101,8 +191,8 @@ function UploadForm({ onUploaded }) {
       setUploading(false);
       setMessage(`${file.name} uploaded.`);
     };
-    request.onerror = () => fail('Could not upload to storage. Check your connection and the bucket CORS settings.');
-    request.send(file);
+    s3Request.onerror = () => fail('Could not upload to storage. Check your connection and the bucket CORS settings.');
+    s3Request.send(file);
   }
 
   const uploadLabel = progress === 100 ? 'Finishing…' : `Uploading… ${progress}%`;
@@ -171,7 +261,7 @@ function FileList({ files, error, onDeleted }) {
     setMessage('');
     setDeletingKey(file.key);
     try {
-      const response = await fetch(`${filesEndpoint}?key=${encodeURIComponent(file.key)}`, { method: 'DELETE' });
+      const response = await request(`${filesEndpoint}?key=${encodeURIComponent(file.key)}`, { method: 'DELETE' });
       if (response.ok) {
         await onDeleted();
         setMessage(`${file.name} deleted.`);
@@ -188,7 +278,7 @@ function FileList({ files, error, onDeleted }) {
   async function download(file) {
     setMessage('');
     try {
-      const response = await fetch(`${downloadUrlEndpoint}?key=${encodeURIComponent(file.key)}`);
+      const response = await request(`${downloadUrlEndpoint}?key=${encodeURIComponent(file.key)}`);
       if (!response.ok) {
         setMessage(`Could not download ${file.name} (HTTP ${response.status}).`);
         return;
@@ -252,13 +342,13 @@ function FileList({ files, error, onDeleted }) {
   );
 }
 
-function App() {
+function Files() {
   const [files, setFiles] = useState(null);
   const [error, setError] = useState('');
 
   const loadFiles = useCallback(async () => {
     try {
-      const response = await fetch(filesEndpoint);
+      const response = await request(filesEndpoint);
       if (!response.ok) {
         setError(`Could not load your files (HTTP ${response.status}).`);
         return;
@@ -275,10 +365,64 @@ function App() {
   }, [loadFiles]);
 
   return (
-    <main>
-      <header>Cloud File Storage</header>
+    <>
       <UploadForm onUploaded={loadFiles} />
       <FileList files={files} error={error} onDeleted={loadFiles} />
+    </>
+  );
+}
+
+function App() {
+  // undefined while checking, null when signed out.
+  const [user, setUser] = useState(undefined);
+  const [error, setError] = useState('');
+
+  const loadUser = useCallback(async () => {
+    try {
+      const response = await request(meEndpoint);
+      if (response.ok) setUser(await response.json());
+      setError(response.ok || response.status === 401 ? '' : `Could not load your account (HTTP ${response.status}).`);
+    } catch {
+      setError('Could not reach the server.');
+    }
+  }, []);
+
+  useEffect(() => {
+    const signedOut = () => setUser(null);
+    window.addEventListener('signed-out', signedOut);
+    loadUser();
+    return () => window.removeEventListener('signed-out', signedOut);
+  }, [loadUser]);
+
+  async function logOut() {
+    try {
+      const response = await request(logoutEndpoint, { method: 'POST' });
+      if (!response.ok) {
+        setError(`Could not log out (HTTP ${response.status}).`);
+        return;
+      }
+    } catch {
+      setError('Could not reach the server.');
+      return;
+    }
+    // Shows the login form and fetches the fresh token that logging in needs.
+    await loadUser();
+  }
+
+  return (
+    <main>
+      <header>
+        <span>Cloud File Storage</span>
+        {user && (
+          <div>
+            <span>{user.email}</span>
+            <button type="button" onClick={logOut}>Log out</button>
+          </div>
+        )}
+      </header>
+      {error && <p role="alert">{error}</p>}
+      {user === null && <AuthForm onSignedIn={loadUser} />}
+      {user && <Files />}
     </main>
   );
 }

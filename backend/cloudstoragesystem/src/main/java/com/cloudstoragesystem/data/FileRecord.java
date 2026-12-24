@@ -32,15 +32,20 @@ public class FileRecord {
     @Column(name = "uploaded_at")
     private Instant uploadedAt;
 
+    // Null only for files uploaded before accounts existed.
+    @Column(name = "owner_id")
+    private Long ownerId;
+
     protected FileRecord() {
         // Required by JPA.
     }
 
-    public FileRecord(String s3Key, String name, String contentType, long size) {
+    public FileRecord(String s3Key, String name, String contentType, long size, Long ownerId) {
         this.s3Key = s3Key;
         this.name = name;
         this.contentType = contentType;
         this.size = size;
+        this.ownerId = ownerId;
     }
 
     public String getS3Key() {
@@ -61,6 +66,14 @@ public class FileRecord {
 
     public Instant getUploadedAt() {
         return uploadedAt;
+    }
+
+    public Long getOwnerId() {
+        return ownerId;
+    }
+
+    public void setOwnerId(Long ownerId) {
+        this.ownerId = ownerId;
     }
 
     public boolean isUploaded() {

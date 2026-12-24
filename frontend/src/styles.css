@@ -8,7 +8,15 @@
 * { box-sizing: border-box; }
 body { margin: 0; }
 main { width: min(100% - 2rem, 36rem); margin: clamp(2rem, 10vh, 8rem) auto; }
-header { color: #a8c2de; font-size: .875rem; font-weight: 700; margin-bottom: 1rem; }
+header { display: flex; align-items: center; justify-content: space-between; gap: 1rem; min-height: 2.75rem; color: #a8c2de; font-size: .875rem; font-weight: 700; margin-bottom: 1rem; }
+header div { display: flex; align-items: center; gap: .75rem; min-width: 0; }
+header div span { overflow-wrap: anywhere; }
+header button { flex-shrink: 0; }
+label { display: block; margin-bottom: 1rem; font-weight: 700; }
+label input { display: block; width: 100%; margin-top: .375rem; font: inherit; color: inherit; background: #101722; border: 1px solid #54708d; border-radius: .625rem; padding: .625rem .75rem; }
+label input:focus-visible { outline: 3px solid #a8f4e6; outline-offset: 1px; }
+label small { display: block; margin-top: .375rem; color: #a8c2de; font-weight: 400; }
+.link { border: 0; background: none; padding: .25rem 0; color: #79e5cf; }
 form, .files { background: #192434; border: 1px solid #34465d; border-radius: 1.25rem; padding: clamp(1rem, 5vw, 2rem); }
 h1 { margin: 0 0 1.25rem; font-size: clamp(1.75rem, 6vw, 2.5rem); }
 .drop-zone { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 11rem; border: 2px dashed #54708d; border-radius: .875rem; padding: 1.5rem 1rem; text-align: center; transition: border-color .2s, background .2s; }

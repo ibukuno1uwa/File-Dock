@@ -1,0 +1,20 @@
+[Unit]
+Description=File Dock
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=filedock
+EnvironmentFile=/etc/filedock.env
+ExecStart=/usr/bin/java -Xmx512m -jar /srv/filedock/app.jar
+# Java exits with 143 when it is stopped normally.
+SuccessExitStatus=143
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target

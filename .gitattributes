@@ -1,0 +1,2 @@
+# These run on Linux, which cannot read Windows line endings.
+deploy/server/* text eol=lf

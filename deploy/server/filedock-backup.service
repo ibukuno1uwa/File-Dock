@@ -1,0 +1,8 @@
+[Unit]
+Description=Back up the File Dock database to S3
+After=network-online.target postgresql.service
+
+[Service]
+Type=oneshot
+Environment=HOME=/root
+ExecStart=/usr/local/bin/filedock-backup

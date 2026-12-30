@@ -1,0 +1,9 @@
+{
+  "CORSRules": [
+    {
+      "AllowedHeaders": ["*"],
+      "AllowedMethods": ["PUT"],
+      "AllowedOrigins": ["http://localhost:5173", "https://filedock.duckdns.org"]
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "Rules": [
+    {
+      "ID": "Delete parts of abandoned uploads",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "" },
+      "AbortIncompleteMultipartUpload": { "DaysAfterInitiation": 2 }
+    },
+    {
+      "ID": "Delete old database backups",
+      "Status": "Enabled",
+      "Filter": { "Prefix": "backups/" },
+      "Expiration": { "Days": 14 }
+    }
+  ]
+}

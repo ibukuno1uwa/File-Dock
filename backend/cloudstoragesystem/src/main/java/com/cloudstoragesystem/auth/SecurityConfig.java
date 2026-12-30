@@ -11,6 +11,7 @@ import org.springframework.security.crypto.factory.PasswordEncoderFactories;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.HttpStatusEntryPoint;
+import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.security.web.authentication.logout.HttpStatusReturningLogoutSuccessHandler;
 
 import com.cloudstoragesystem.data.UserAccount;
@@ -31,6 +32,7 @@ public class SecurityConfig {
                 .anyRequest().authenticated())
             // The frontend sends the XSRF-TOKEN cookie back in the X-XSRF-TOKEN header.
             .csrf(csrf -> csrf.spa())
+            .addFilterBefore(new LoginLimitFilter(), UsernamePasswordAuthenticationFilter.class)
             // Answers with status codes rather than redirects, because the frontend shows the pages.
             .formLogin(login -> login
                 .loginProcessingUrl("/auth/login")

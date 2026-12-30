@@ -16,10 +16,12 @@ export function Auth({ onSignedIn }) {
         body: JSON.stringify({ email, password }),
       });
       if (response.status === 409) return 'An account with this email already exists.';
+      if (response.status === 429) return 'Too many new accounts from this network. Try again tomorrow.';
       if (response.status === 400) return 'Enter a valid email and a password of 8 to 72 characters.';
       if (!response.ok) return `Could not create the account (HTTP ${response.status}).`;
     }
     const response = await request('/auth/login', { method: 'POST', body: new URLSearchParams({ email, password }) });
+    if (response.status === 429) return 'Too many tries. Wait 15 minutes, then try again.';
     if (response.status === 401) return 'Wrong email or password.';
     if (!response.ok) return `Could not log in (HTTP ${response.status}).`;
     await onSignedIn();

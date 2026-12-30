@@ -23,6 +23,7 @@ import org.springframework.mock.web.MockHttpSession;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
 import org.springframework.transaction.annotation.Transactional;
 
 import com.cloudstoragesystem.data.FileRecord;
@@ -50,14 +51,23 @@ class AccountTests {
     private S3Client s3;
 
     private final String email = UUID.randomUUID() + "@example.com";
+    // Each test has its own address, so the limits of one do not affect another.
+    private String address = UUID.randomUUID().toString();
+
+    private RequestPostProcessor fromAddress() {
+        return request -> {
+            request.setRemoteAddr(address);
+            return request;
+        };
+    }
 
     private ResultActions signup(String email, String password) throws Exception {
-        return mvc.perform(post("/auth/signup").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+        return mvc.perform(post("/auth/signup").with(csrf()).with(fromAddress()).contentType(MediaType.APPLICATION_JSON)
             .content("{\"email\":\"%s\",\"password\":\"%s\"}".formatted(email, password)));
     }
 
     private ResultActions login(String email, String password) throws Exception {
-        return mvc.perform(post("/auth/login").with(csrf()).param("email", email).param("password", password));
+        return mvc.perform(post("/auth/login").with(csrf()).with(fromAddress()).param("email", email).param("password", password));
     }
 
     @Test
@@ -94,6 +104,36 @@ class AccountTests {
 
         signup(email, PASSWORD).andExpect(status().isCreated());
         signup(email.toUpperCase(), PASSWORD).andExpect(status().isConflict());
+    }
+
+    @Test
+    void limitsPasswordGuessing() throws Exception {
+        signup(email, PASSWORD).andExpect(status().isCreated());
+        for (int i = 0; i < 9; i++) login(email, "wrong password").andExpect(status().isUnauthorized());
+        // Logging in correctly clears the earlier mistakes.
+        login(email, PASSWORD).andExpect(status().isNoContent());
+
+        for (int i = 0; i < 10; i++) login(email, "wrong password").andExpect(status().isUnauthorized());
+        login(email, PASSWORD).andExpect(status().isTooManyRequests());
+        login(email.toUpperCase(), PASSWORD).andExpect(status().isTooManyRequests());
+
+        // The owner can still log in from somewhere else.
+        address = UUID.randomUUID().toString();
+        login(email, PASSWORD).andExpect(status().isNoContent());
+    }
+
+    @Test
+    void limitsTryingManyAccounts() throws Exception {
+        for (int i = 0; i < 50; i++) login(i + email, PASSWORD).andExpect(status().isUnauthorized());
+        login("another-" + email, PASSWORD).andExpect(status().isTooManyRequests());
+    }
+
+    @Test
+    void limitsNewAccountsPerAddress() throws Exception {
+        for (int i = 0; i < 3; i++) signup("not-an-email", PASSWORD).andExpect(status().isBadRequest());
+        for (int i = 0; i < 5; i++) signup(i + email, PASSWORD).andExpect(status().isCreated());
+        signup("sixth-" + email, PASSWORD).andExpect(status().isTooManyRequests());
+        assertFalse(users.findByEmail("sixth-" + email).isPresent());
     }
 
     @Test

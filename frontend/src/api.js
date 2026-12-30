@@ -68,6 +68,7 @@ async function call(path, signal, options) {
   } catch {
     throw new Error('Could not reach the server');
   }
+  if (response.status === 507) throw new Error('Not enough storage left');
   if (!response.ok) throw new Error(`Upload failed (HTTP ${response.status})`);
   return response.json();
 }
@@ -91,10 +92,16 @@ export async function uploadFile(file, onProgress, signal) {
 
 async function uploadFileRegular(file, contentType, onProgress, signal) {
   const { url, key } = await call('/files/upload-url', signal, describe(file, contentType));
-  // Must match the type the URL was signed for, or S3 rejects the upload.
-  await sendToStorage(url, file, contentType, onProgress, signal);
-  // The file is only listed once the server has confirmed it is in S3.
-  return call(`/files/complete?key=${encodeURIComponent(key)}`, signal);
+  try {
+    // Must match the type the URL was signed for, or S3 rejects the upload.
+    await sendToStorage(url, file, contentType, onProgress, signal);
+    // The file is only listed once the server has confirmed it is in S3.
+    return await call(`/files/complete?key=${encodeURIComponent(key)}`, signal);
+  } catch (error) {
+    // Trying again starts a new upload, so this one should stop using storage.
+    if (!signal.aborted) deleteFile(key).catch(() => {});
+    throw error;
+  }
 }
 
 async function uploadFileMultipart(file, contentType, onProgress, signal) {

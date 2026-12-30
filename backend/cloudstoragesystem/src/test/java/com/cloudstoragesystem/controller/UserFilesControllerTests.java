@@ -7,12 +7,14 @@ import static org.hamcrest.Matchers.not;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -43,7 +45,9 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import com.cloudstoragesystem.auth.CurrentUser;
 import com.cloudstoragesystem.data.FileRecord;
 import com.cloudstoragesystem.data.FileRepository;
+import com.cloudstoragesystem.data.StorageLimit;
 import com.cloudstoragesystem.data.UserAccount;
+import com.cloudstoragesystem.data.UserRepository;
 
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
@@ -72,7 +76,8 @@ class UserFilesControllerTests {
         .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test")))
         .build();
     private final MockMvc mvc = MockMvcBuilders
-        .standaloneSetup(new UserFilesController(s3, presigner, files, "test-bucket"))
+        .standaloneSetup(new UserFilesController(s3, presigner, files,
+            new StorageLimit(files, mock(UserRepository.class)), "test-bucket"))
         .setCustomArgumentResolvers(new AuthenticationPrincipalArgumentResolver())
         .build();
 
@@ -256,7 +261,7 @@ class UserFilesControllerTests {
             .andExpect(jsonPath("$.partSize").value(10 * MB))
             .andExpect(jsonPath("$.uploadId").doesNotExist());
         ArgumentCaptor<FileRecord> saved = ArgumentCaptor.forClass(FileRecord.class);
-        verify(files).save(saved.capture());
+        verify(files, times(2)).save(saved.capture());
         assertEquals("upload-1", saved.getValue().getUploadId());
         assertFalse(saved.getValue().isUploaded());
 
@@ -318,7 +323,38 @@ class UserFilesControllerTests {
         FileRecord file = unfinishedUpload(25 * MB);
         multipart("cancel").andExpect(status().isNoContent());
         verify(s3).abortMultipartUpload(any(Consumer.class));
-        verify(files).delete(file);
+        verify(files).deleteByS3Key(file.getS3Key());
+    }
+
+    @Test
+    void refusesUploadsOverTheStorageLimit() throws Exception {
+        when(files.totalSizeByOwnerId(USER_ID)).thenReturn(495 * MB);
+        requestUrl("fits.txt", "text/plain", 5 * MB).andExpect(status().isOk());
+        requestUrl("big.txt", "text/plain", 5 * MB + 1).andExpect(status().isInsufficientStorage());
+
+        mvc.perform(post("/files/multipart").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"fileName\":\"big.zip\",\"contentType\":\"application/zip\",\"size\":%d}".formatted(20 * MB)))
+            .andExpect(status().isInsufficientStorage());
+        verifyNoInteractions(s3);
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void clearsAbandonedUploadsBeforeCheckingTheLimit() throws Exception {
+        FileRecord abandoned = unfinishedUpload(100 * MB);
+        when(files.findByOwnerIdAndUploadedAtIsNullAndCreatedAtBefore(any(), any())).thenReturn(List.of(abandoned));
+        requestUrl("a.txt", "text/plain", 10).andExpect(status().isOk());
+        verify(s3).abortMultipartUpload(any(Consumer.class));
+        verify(files).deleteByS3Key(abandoned.getS3Key());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void givesSpaceBackIfS3CannotStartTheUpload() throws Exception {
+        when(s3.createMultipartUpload(any(Consumer.class))).thenThrow(new IllegalStateException("S3 is down"));
+        assertThrows(Exception.class, () -> mvc.perform(post("/files/multipart").contentType(MediaType.APPLICATION_JSON)
+            .content("{\"fileName\":\"big.zip\",\"contentType\":\"application/zip\",\"size\":%d}".formatted(20 * MB))));
+        verify(files).delete(any(FileRecord.class));
     }
 
     @Test

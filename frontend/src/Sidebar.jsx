@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useRef } from 'react';
-import { formatSize, getKind, kinds } from './files.js';
+import { formatSize, getKind, kinds, storageLimit } from './files.js';
 import { Icon } from './icons.jsx';
 
 export function Sidebar({ files, tab, onTab, onUpload }) {
@@ -14,6 +14,7 @@ export function Sidebar({ files, tab, onTab, onUpload }) {
     sizes[kind] = (sizes[kind] ?? 0) + file.size;
     counts[kind] = (counts[kind] ?? 0) + 1;
   }
+  const used = files.reduce((total, file) => total + file.size, 0);
   const largestFirst = Object.keys(sizes).sort((a, b) => sizes[b] - sizes[a]);
   // "Other files" only appears when there are some.
   const tabs = ['all', ...Object.keys(kinds).filter((kind) => kind !== 'other' || counts.other || tab === 'other')];
@@ -65,7 +66,7 @@ export function Sidebar({ files, tab, onTab, onUpload }) {
       </nav>
       {files.length > 0 && (
         <div className="use">
-          <strong>{formatSize(files.reduce((total, file) => total + file.size, 0))} stored</strong>
+          <strong>{formatSize(used)} of {storageLimit / 1024 / 1024} MB used</strong>
           <div>
             {largestFirst.map((kind) => (
               <i
@@ -74,6 +75,7 @@ export function Sidebar({ files, tab, onTab, onUpload }) {
                 title={`${kinds[kind].plural}: ${formatSize(sizes[kind])}`}
               />
             ))}
+            <i style={{ '--c': '#d9dbd8', flexGrow: Math.max(0, storageLimit - used), flexBasis: 0 }} />
           </div>
           <p>Mostly {kinds[largestFirst[0]].plural.toLowerCase()}</p>
         </div>

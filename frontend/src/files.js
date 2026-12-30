@@ -26,6 +26,9 @@ export function getKind(name) {
   return kindOf[getExtension(name)] ?? 'other';
 }
 
+// Must match MAX_BYTES_PER_USER in StorageLimit.java.
+export const storageLimit = 500 * 1024 * 1024;
+
 // Files the viewer can try to show.
 export function canView(name) {
   return ['image', 'media'].includes(getKind(name));

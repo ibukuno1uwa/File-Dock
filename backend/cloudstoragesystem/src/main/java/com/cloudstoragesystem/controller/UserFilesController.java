@@ -4,6 +4,7 @@ package com.cloudstoragesystem.controller;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.Instant;
 import java.util.List;
 import java.util.UUID;
 import java.util.stream.IntStream;
@@ -33,6 +34,7 @@ import com.cloudstoragesystem.beans.UploadUrlRequest;
 import com.cloudstoragesystem.beans.UploadUrlResponse;
 import com.cloudstoragesystem.data.FileRecord;
 import com.cloudstoragesystem.data.FileRepository;
+import com.cloudstoragesystem.data.StorageLimit;
 
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.CompletedPart;
@@ -61,18 +63,22 @@ public class UserFilesController {
     // Matches the column sizes in the files table.
     private static final int MAX_TEXT_LENGTH = 255;
     private static final Duration URL_LIFETIME = Duration.ofMinutes(5);
+    // Uploads that take longer than this are treated as abandoned.
+    private static final Duration MAX_UPLOAD_TIME = Duration.ofDays(1);
     private static final String UPLOAD_PREFIX = "uploads/";
 
     private final S3Client s3;
     private final S3Presigner presigner;
     private final FileRepository files;
+    private final StorageLimit storageLimit;
     private final String bucketName;
 
-    public UserFilesController(S3Client s3, S3Presigner presigner, FileRepository files,
+    public UserFilesController(S3Client s3, S3Presigner presigner, FileRepository files, StorageLimit storageLimit,
             @Value("${aws.s3.bucket}") String bucketName) {
         this.s3 = s3;
         this.presigner = presigner;
         this.files = files;
+        this.storageLimit = storageLimit;
         this.bucketName = bucketName;
     }
 
@@ -97,14 +103,19 @@ public class UserFilesController {
         validateUpload(request, MAX_FILE_SIZE_MULTIPART);
 
         String key = createKey(request.fileName());
-        String uploadId = s3.createMultipartUpload(create -> create
-            .bucket(bucketName)
-            .key(key)
-            .contentType(request.contentType())).uploadId();
-
-        // The uploadId stays on the server, so later requests can only reach the user's own uploads.
         FileRecord file = new FileRecord(key, request.fileName(), request.contentType(), request.size(), user.getId());
-        file.setUploadId(uploadId);
+        reserveStorage(file);
+        try {
+            // The uploadId stays on the server, so later requests can only reach the user's own uploads.
+            file.setUploadId(s3.createMultipartUpload(create -> create
+                .bucket(bucketName)
+                .key(key)
+                .contentType(request.contentType())).uploadId());
+        } catch (RuntimeException e) {
+            // Give the space back, because nothing was started.
+            files.delete(file);
+            throw e;
+        }
         files.save(file);
 
         return new MultipartUploadResponse(key, PART_SIZE);
@@ -170,15 +181,7 @@ public class UserFilesController {
     public void cancelMultipartUpload(@RequestParam("key") String key, @AuthenticationPrincipal CurrentUser user) {
         FileRecord file = files.findByS3KeyAndOwnerId(key, user.getId()).orElseThrow(UserFilesController::fileNotFound);
         requireUnfinishedMultipart(file);
-        try {
-            s3.abortMultipartUpload(abort -> abort
-                .bucket(bucketName)
-                .key(key)
-                .uploadId(file.getUploadId()));
-        } catch (NoSuchUploadException e) {
-            // S3 has already discarded the parts.
-        }
-        files.delete(file);
+        removeFile(file);
     }
 
     // Lists the parts S3 does not have yet, so an interrupted upload can continue. Empty if it finished.
@@ -218,7 +221,7 @@ public class UserFilesController {
                 .contentLength(request.size())));
 
         // Hidden from the list until completeUpload confirms the file reached S3.
-        files.save(new FileRecord(key, request.fileName(), request.contentType(), request.size(), user.getId()));
+        reserveStorage(new FileRecord(key, request.fileName(), request.contentType(), request.size(), user.getId()));
 
         return new UploadUrlResponse(presigned.url().toString(), key);
     }
@@ -270,12 +273,30 @@ public class UserFilesController {
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void deleteFile(@RequestParam("key") String key, @AuthenticationPrincipal CurrentUser user) {
         // Only touch S3 for the user's own files, never other objects in the bucket.
-        if (files.findByS3KeyAndOwnerId(key, user.getId()).isEmpty()) {
-            return;
+        files.findByS3KeyAndOwnerId(key, user.getId()).ifPresent(this::removeFile);
+    }
+
+    // S3 goes first: if it fails, the file stays in the database and the delete can be retried.
+    private void removeFile(FileRecord file) {
+        if (file.getUploadId() != null) {
+            try {
+                s3.abortMultipartUpload(abort -> abort
+                    .bucket(bucketName)
+                    .key(file.getS3Key())
+                    .uploadId(file.getUploadId()));
+            } catch (NoSuchUploadException e) {
+                // S3 has already discarded or joined the parts.
+            }
         }
-        // S3 goes first: if it fails, the file stays in the list and the delete can be retried.
-        s3.deleteObject(delete -> delete.bucket(bucketName).key(key));
-        files.deleteByS3Key(key);
+        s3.deleteObject(delete -> delete.bucket(bucketName).key(file.getS3Key()));
+        files.deleteByS3Key(file.getS3Key());
+    }
+
+    private void reserveStorage(FileRecord file) {
+        // Uploads that were abandoned should not use up the user's space forever.
+        files.findByOwnerIdAndUploadedAtIsNullAndCreatedAtBefore(file.getOwnerId(), Instant.now().minus(MAX_UPLOAD_TIME))
+            .forEach(this::removeFile);
+        storageLimit.reserve(file);
     }
 
     private static void validateUpload(UploadUrlRequest request, long maxSize) {

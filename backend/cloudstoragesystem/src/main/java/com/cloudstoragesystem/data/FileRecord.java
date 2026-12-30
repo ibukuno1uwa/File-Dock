@@ -28,6 +28,9 @@ public class FileRecord {
 
     private long size;
 
+    @Column(name = "created_at")
+    private Instant createdAt;
+
     // Null until the file is confirmed to be in S3.
     @Column(name = "uploaded_at")
     private Instant uploadedAt;
@@ -50,6 +53,7 @@ public class FileRecord {
         this.contentType = contentType;
         this.size = size;
         this.ownerId = ownerId;
+        this.createdAt = Instant.now();
     }
 
     public String getS3Key() {

@@ -1,5 +1,6 @@
 package com.cloudstoragesystem.data;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 
@@ -16,6 +17,13 @@ public interface FileRepository extends JpaRepository<FileRecord, Long> {
     Optional<FileRecord> findByS3KeyAndOwnerId(String s3Key, Long ownerId);
 
     List<FileRecord> findByOwnerIdAndUploadedAtIsNotNullOrderByUploadedAtDesc(Long ownerId);
+
+    // Uploads that were started before the given time and never finished.
+    List<FileRecord> findByOwnerIdAndUploadedAtIsNullAndCreatedAtBefore(Long ownerId, Instant time);
+
+    // Includes unfinished uploads. The sum of no files is null, so coalesce turns it into 0.
+    @Query("select coalesce(sum(f.size), 0) from FileRecord f where f.ownerId = :ownerId")
+    long totalSizeByOwnerId(@Param("ownerId") Long ownerId);
 
     @Transactional
     @Modifying

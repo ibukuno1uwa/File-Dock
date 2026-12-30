@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { formatDate, formatSize, getExtension, getKind, kinds } from './files.js';
+import { canView, formatDate, formatSize, getExtension, getKind, isVideo, kinds } from './files.js';
 import { FileIcon, Icon, IconButton } from './icons.jsx';
 import { Preview, Thumbnail } from './previews.jsx';
 
@@ -28,12 +28,13 @@ function transitionStyle(file, animated) {
   return animated ? { viewTransitionName: `f${file.key.replace(/[^a-zA-Z0-9]/g, '')}`.slice(0, 80) } : undefined;
 }
 
-export function Card({ file, on, fresh, checked, animated, onOpen, onToggle }) {
+export function Card({ file, on, fresh, checked, animated, onOpen, onToggle, onView }) {
   return (
     <div
       className={`card f ${on ? 'on' : ''} ${fresh ? 'fresh' : ''}`}
       style={transitionStyle(file, animated)}
       onClick={() => onOpen(file.key)}
+      onDoubleClick={(event) => onView(file, event)}
     >
       {onToggle && <Checkbox file={file} checked={checked} onToggle={onToggle} />}
       <Preview file={file} />
@@ -42,12 +43,13 @@ export function Card({ file, on, fresh, checked, animated, onOpen, onToggle }) {
   );
 }
 
-function Row({ file, on, fresh, checked, animated, onOpen, onToggle, onDownload, onDelete }) {
+function Row({ file, on, fresh, checked, animated, onOpen, onToggle, onView, onDownload, onDelete }) {
   return (
     <div
       className={`row f ${on ? 'on' : ''} ${fresh ? 'fresh' : ''}`}
       style={transitionStyle(file, animated)}
       onClick={() => onOpen(file.key)}
+      onDoubleClick={(event) => onView(file, event)}
     >
       <Checkbox file={file} checked={checked} onToggle={onToggle} />
       <button type="button" className="nm">
@@ -78,7 +80,7 @@ export function FileList({ files, view, sort, onSort, selected, openKey, freshKe
     return (
       <div className="grid">
         {files.map((file) => (
-          <Card key={file.key} {...itemProps(file)} onOpen={actions.onOpen} onToggle={actions.onToggle} />
+          <Card key={file.key} {...itemProps(file)} onOpen={actions.onOpen} onToggle={actions.onToggle} onView={actions.onView} />
         ))}
       </div>
     );
@@ -105,7 +107,7 @@ export function FileList({ files, view, sort, onSort, selected, openKey, freshKe
   );
 }
 
-export function Details({ file, onClose, onDownload, onDelete }) {
+export function Details({ file, onClose, onView, onDownload, onDelete }) {
   // Keeps showing the last file while the panel slides away.
   const [last, setLast] = useState(file);
   useEffect(() => {
@@ -123,7 +125,15 @@ export function Details({ file, onClose, onDownload, onDelete }) {
               <h2>{shown.name}</h2>
               <IconButton icon="close" label="Close details" onClick={onClose} />
             </header>
-            <Preview file={shown} />
+            <div className="look">
+              <Preview file={shown} />
+              {canView(shown.name) && (
+                <button type="button" aria-label={`Open ${shown.name}`} onClick={() => onView(shown)}>
+                  {/* The drawing for videos already has a play button. */}
+                  {!isVideo(shown.name) && <span><Icon name={getKind(shown.name) === 'media' ? 'play' : 'expand'} /></span>}
+                </button>
+              )}
+            </div>
             <div className="two">
               <button type="button" className="p" onClick={() => onDownload([shown])}><Icon name="download" />Download</button>
               <button type="button" className="d" onClick={() => onDelete([shown])}><Icon name="delete" />Delete</button>

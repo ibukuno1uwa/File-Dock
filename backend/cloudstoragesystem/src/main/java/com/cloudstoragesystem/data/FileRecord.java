@@ -36,6 +36,10 @@ public class FileRecord {
     @Column(name = "owner_id")
     private Long ownerId;
 
+    // Only set while a multipart upload is unfinished.
+    @Column(name = "upload_id")
+    private String uploadId;
+
     protected FileRecord() {
         // Required by JPA.
     }
@@ -74,6 +78,14 @@ public class FileRecord {
 
     public void setOwnerId(Long ownerId) {
         this.ownerId = ownerId;
+    }
+
+    public String getUploadId() {
+        return uploadId;
+    }
+    
+    public void setUploadId(String uploadId) {
+        this.uploadId = uploadId;
     }
 
     public boolean isUploaded() {

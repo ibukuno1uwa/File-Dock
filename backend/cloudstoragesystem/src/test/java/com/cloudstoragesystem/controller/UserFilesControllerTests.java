@@ -12,9 +12,12 @@ import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -22,6 +25,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Optional;
 import java.util.function.Consumer;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -45,15 +49,21 @@ import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CompletedPart;
+import software.amazon.awssdk.services.s3.model.CreateMultipartUploadResponse;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.ListPartsResponse;
 import software.amazon.awssdk.services.s3.model.NoSuchKeyException;
+import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 
 // Signing happens locally, so fake credentials are enough and nothing is sent to AWS.
 class UserFilesControllerTests {
 
     private static final Long USER_ID = 42L;
+    private static final long MB = 1024 * 1024;
 
     private final S3Client s3 = mock(S3Client.class);
     private final FileRepository files = mock(FileRepository.class);
@@ -210,5 +220,113 @@ class UserFilesControllerTests {
         requestUrl("a.txt", "", 10).andExpect(status().isBadRequest());
         requestUrl("a".repeat(256), "text/plain", 10).andExpect(status().isBadRequest());
         verifyNoInteractions(files);
+    }
+
+    private FileRecord unfinishedUpload(long size) {
+        FileRecord file = new FileRecord("uploads/1/big.zip", "big.zip", "application/zip", size, USER_ID);
+        file.setUploadId("upload-1");
+        when(files.findByS3KeyAndOwnerId("uploads/1/big.zip", USER_ID)).thenReturn(Optional.of(file));
+        return file;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void partsInS3(Integer... numbers) {
+        List<Part> parts = Stream.of(numbers).map(n -> Part.builder().partNumber(n).eTag("etag-" + n).build()).toList();
+        when(s3.listParts(any(Consumer.class))).thenReturn(ListPartsResponse.builder().parts(parts).build());
+    }
+
+    private ResultActions multipart(String action) throws Exception {
+        return mvc.perform(post("/files/multipart/" + action).param("key", "uploads/1/big.zip"));
+    }
+
+    private ResultActions partUrl(int partNumber) throws Exception {
+        return mvc.perform(post("/files/multipart/part-url")
+            .param("key", "uploads/1/big.zip").param("partNumber", String.valueOf(partNumber)));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void startsMultipartUploadAndKeepsItsIdOnTheServer() throws Exception {
+        when(s3.createMultipartUpload(any(Consumer.class)))
+            .thenReturn(CreateMultipartUploadResponse.builder().uploadId("upload-1").build());
+        String json = "{\"fileName\":\"big.zip\",\"contentType\":\"application/zip\",\"size\":%d}";
+
+        mvc.perform(post("/files/multipart").contentType(MediaType.APPLICATION_JSON).content(json.formatted(25 * MB)))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.partSize").value(10 * MB))
+            .andExpect(jsonPath("$.uploadId").doesNotExist());
+        ArgumentCaptor<FileRecord> saved = ArgumentCaptor.forClass(FileRecord.class);
+        verify(files).save(saved.capture());
+        assertEquals("upload-1", saved.getValue().getUploadId());
+        assertFalse(saved.getValue().isUploaded());
+
+        mvc.perform(post("/files/multipart").contentType(MediaType.APPLICATION_JSON).content(json.formatted(100 * MB + 1)))
+            .andExpect(status().isContentTooLarge());
+    }
+
+    @Test
+    void signsOnlyPartsTheFileHas() throws Exception {
+        // Exactly two parts: the last one is full size, not empty.
+        unfinishedUpload(20 * MB);
+        partUrl(2).andExpect(status().isOk()).andExpect(jsonPath("$.url").value(allOf(
+            containsString("partNumber=2"),
+            containsString("uploadId=upload-1"),
+            containsString("X-Amz-SignedHeaders=content-length%3Bhost&"))));
+        partUrl(0).andExpect(status().isBadRequest());
+        partUrl(3).andExpect(status().isBadRequest());
+
+        unfinishedUpload(20 * MB + 1);
+        partUrl(3).andExpect(status().isOk());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void joinsPartsWithTheirETags() throws Exception {
+        FileRecord file = unfinishedUpload(20 * MB);
+        partsInS3(1, 2);
+        when(s3.headObject(any(Consumer.class)))
+            .thenReturn(HeadObjectResponse.builder().lastModified(Instant.parse("2026-01-03T00:00:00Z")).build());
+
+        multipart("complete").andExpect(status().isOk());
+        multipart("complete").andExpect(status().isOk());
+
+        ArgumentCaptor<Consumer<CompleteMultipartUploadRequest.Builder>> captor = ArgumentCaptor.forClass(Consumer.class);
+        verify(s3).completeMultipartUpload(captor.capture());
+        assertTrue(file.isUploaded());
+        assertNull(file.getUploadId());
+        // The builder reads the record when it runs, so give it back its id first.
+        file.setUploadId("upload-1");
+        CompleteMultipartUploadRequest request =
+            CompleteMultipartUploadRequest.builder().applyMutation(captor.getValue()).build();
+        assertEquals(List.of("etag-1", "etag-2"), request.multipartUpload().parts().stream().map(CompletedPart::eTag).toList());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void reportsMissingPartsAndRefusesToJoinWithoutThem() throws Exception {
+        unfinishedUpload(25 * MB);
+        partsInS3(2);
+        multipart("missing-parts").andExpect(status().isOk()).andExpect(content().json("[1,3]"));
+        multipart("complete").andExpect(status().isConflict());
+        verify(s3, never()).completeMultipartUpload(any(Consumer.class));
+        verify(files, never()).save(any());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void cancelDiscardsPartsAndRecord() throws Exception {
+        FileRecord file = unfinishedUpload(25 * MB);
+        multipart("cancel").andExpect(status().isNoContent());
+        verify(s3).abortMultipartUpload(any(Consumer.class));
+        verify(files).delete(file);
+    }
+
+    @Test
+    void multipartStepsRefuseUnknownFiles() throws Exception {
+        for (String action : List.of("complete", "cancel", "missing-parts")) {
+            multipart(action).andExpect(status().isNotFound());
+        }
+        partUrl(1).andExpect(status().isNotFound());
+        verifyNoInteractions(s3);
     }
 }

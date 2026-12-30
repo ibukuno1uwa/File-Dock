@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { uploadFile } from './api.js';
+import { cancelUpload, uploadFile } from './api.js';
 
 const maxAtOnce = 3;
 let nextId = 1;
@@ -73,6 +73,7 @@ export function useUploads(onUploaded) {
 
   // Running uploads carry on, so they stay in the tray.
   function dismiss() {
+    uploads.filter((upload) => upload.status === 'failed').forEach((upload) => cancelUpload(upload.file));
     setUploads((current) => current.filter((upload) => upload.status === 'uploading'));
   }
 

@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
+import java.util.stream.IntStream;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.ContentDisposition;
@@ -26,6 +27,7 @@ import org.springframework.web.server.ResponseStatusException;
 import com.cloudstoragesystem.auth.CurrentUser;
 import com.cloudstoragesystem.beans.DownloadUrlResponse;
 import com.cloudstoragesystem.beans.FileInfo;
+import com.cloudstoragesystem.beans.MultipartUploadResponse;
 import com.cloudstoragesystem.beans.StoredFile;
 import com.cloudstoragesystem.beans.UploadUrlRequest;
 import com.cloudstoragesystem.beans.UploadUrlResponse;
@@ -33,11 +35,15 @@ import com.cloudstoragesystem.data.FileRecord;
 import com.cloudstoragesystem.data.FileRepository;
 
 import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.model.CompletedPart;
 import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.NoSuchUploadException;
+import software.amazon.awssdk.services.s3.model.Part;
 import software.amazon.awssdk.services.s3.model.S3Exception;
 import software.amazon.awssdk.services.s3.presigner.S3Presigner;
 import software.amazon.awssdk.services.s3.presigner.model.PresignedGetObjectRequest;
 import software.amazon.awssdk.services.s3.presigner.model.PresignedPutObjectRequest;
+import software.amazon.awssdk.services.s3.presigner.model.PresignedUploadPartRequest;
 
 
 @RestController
@@ -45,6 +51,12 @@ import software.amazon.awssdk.services.s3.presigner.model.PresignedPutObjectRequ
 public class UserFilesController {
 
     private static final long MAX_FILE_SIZE = 10L * 1024 * 1024;
+
+    // The maximum size for a single-part upload is 10MB. Multipart uploads can be larger.
+    private static final long MAX_FILE_SIZE_MULTIPART = 100L * 1024 * 1024;
+    // S3 needs every part except the last to be at least 5MB.
+    private static final long PART_SIZE = 10L * 1024 * 1024;
+
     private static final int MAX_KEY_NAME_LENGTH = 200;
     // Matches the column sizes in the files table.
     private static final int MAX_TEXT_LENGTH = 255;
@@ -79,26 +91,122 @@ public class UserFilesController {
 
     }
 
+    // Starts a multipart upload, used for files too large for a single PUT.
+    @PostMapping(value = "/multipart", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
+    public MultipartUploadResponse uploadMultipart(@RequestBody UploadUrlRequest request, @AuthenticationPrincipal CurrentUser user) {
+        validateUpload(request, MAX_FILE_SIZE_MULTIPART);
+
+        String key = createKey(request.fileName());
+        String uploadId = s3.createMultipartUpload(create -> create
+            .bucket(bucketName)
+            .key(key)
+            .contentType(request.contentType())).uploadId();
+
+        // The uploadId stays on the server, so later requests can only reach the user's own uploads.
+        FileRecord file = new FileRecord(key, request.fileName(), request.contentType(), request.size(), user.getId());
+        file.setUploadId(uploadId);
+        files.save(file);
+
+        return new MultipartUploadResponse(key, PART_SIZE);
+    }
+
+    // Returns a short-lived URL the browser uses to PUT one part straight to S3. Part numbers start at 1.
+    @PostMapping(value = "/multipart/part-url", produces = MediaType.APPLICATION_JSON_VALUE)
+    public DownloadUrlResponse getPartUrl(@RequestParam("key") String key, @RequestParam("partNumber") int partNumber, @AuthenticationPrincipal CurrentUser user) {
+        FileRecord file = files.findByS3KeyAndOwnerId(key, user.getId()).orElseThrow(UserFilesController::fileNotFound);
+        requireUnfinishedMultipart(file);
+        if (partNumber < 1 || partNumber > partCount(file)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid part number");
+        }
+
+        // Every part is PART_SIZE except the last, which is whatever remains.
+        long partSize = Math.min(PART_SIZE, file.getSize() - (partNumber - 1) * PART_SIZE);
+        PresignedUploadPartRequest presigned = presigner.presignUploadPart(presign -> presign
+            .signatureDuration(URL_LIFETIME)
+            .uploadPartRequest(part -> part
+                .bucket(bucketName)
+                .key(key)
+                .uploadId(file.getUploadId())
+                .partNumber(partNumber)
+                .contentLength(partSize)));
+        return new DownloadUrlResponse(presigned.url().toString());
+    }
+
+    // Called by the browser after every part is in S3. Joins them into one file. Safe to repeat.
+    @PostMapping(value = "/multipart/complete", produces = MediaType.APPLICATION_JSON_VALUE)
+    public StoredFile completeMultipartUpload(@RequestParam("key") String key, @AuthenticationPrincipal CurrentUser user) {
+        FileRecord file = files.findByS3KeyAndOwnerId(key, user.getId()).orElseThrow(UserFilesController::fileNotFound);
+        if (file.isUploaded()) {
+            return toStoredFile(file);
+        }
+        requireUnfinishedMultipart(file);
+
+        try {
+            // S3 needs the number and ETag of each part to join them.
+            List<CompletedPart> parts = listUploadedParts(file).stream()
+                .map(part -> CompletedPart.builder().partNumber(part.partNumber()).eTag(part.eTag()).build())
+                .toList();
+            if (parts.size() != partCount(file)) {
+                throw new ResponseStatusException(HttpStatus.CONFLICT, "Some parts have not been uploaded yet");
+            }
+            s3.completeMultipartUpload(complete -> complete
+                .bucket(bucketName)
+                .key(key)
+                .uploadId(file.getUploadId())
+                .multipartUpload(upload -> upload.parts(parts)));
+        } catch (NoSuchUploadException e) {
+            // An earlier attempt may have joined the parts already. The check below finds out.
+        }
+
+        file.markUploaded(findUploadInS3(key).lastModified());
+        file.setUploadId(null);
+        files.save(file);
+        return toStoredFile(file);
+    }
+
+    // Throws away an unfinished upload and its parts, which would otherwise keep costing money.
+    @PostMapping("/multipart/cancel")
+    @ResponseStatus(HttpStatus.NO_CONTENT)
+    public void cancelMultipartUpload(@RequestParam("key") String key, @AuthenticationPrincipal CurrentUser user) {
+        FileRecord file = files.findByS3KeyAndOwnerId(key, user.getId()).orElseThrow(UserFilesController::fileNotFound);
+        requireUnfinishedMultipart(file);
+        try {
+            s3.abortMultipartUpload(abort -> abort
+                .bucket(bucketName)
+                .key(key)
+                .uploadId(file.getUploadId()));
+        } catch (NoSuchUploadException e) {
+            // S3 has already discarded the parts.
+        }
+        files.delete(file);
+    }
+
+    // Lists the parts S3 does not have yet, so an interrupted upload can continue. Empty if it finished.
+    @PostMapping(value = "/multipart/missing-parts", produces = MediaType.APPLICATION_JSON_VALUE)
+    public List<Integer> getMissingParts(@RequestParam("key") String key, @AuthenticationPrincipal CurrentUser user) {
+        FileRecord file = files.findByS3KeyAndOwnerId(key, user.getId()).orElseThrow(UserFilesController::fileNotFound);
+        if (file.isUploaded()) {
+            return List.of();
+        }
+        requireUnfinishedMultipart(file);
+        try {
+            List<Integer> uploadedParts = listUploadedParts(file).stream().map(Part::partNumber).toList();
+            return IntStream.rangeClosed(1, partCount(file))
+                .filter(partNumber -> !uploadedParts.contains(partNumber))
+                .boxed()
+                .toList();
+        } catch (NoSuchUploadException e) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "This upload can no longer be continued", e);
+        }
+    }
+
     // Returns a short-lived URL the browser uses to PUT the file straight to S3.
     @PostMapping(value = "/upload-url", consumes = MediaType.APPLICATION_JSON_VALUE, produces = MediaType.APPLICATION_JSON_VALUE)
     public UploadUrlResponse createUploadUrl(@RequestBody UploadUrlRequest request,
             @AuthenticationPrincipal CurrentUser user) {
-        if (request.fileName() == null || request.fileName().isBlank()
-                || request.contentType() == null || request.contentType().isBlank()) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File name and content type are required");
-        }
-        if (request.fileName().length() > MAX_TEXT_LENGTH || request.contentType().length() > MAX_TEXT_LENGTH) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File name or content type is too long");
-        }
-        if (request.size() <= 0) {
-            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File is empty");
-        }
-        if (request.size() > MAX_FILE_SIZE) {
-            throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE, "File must be 10MB or less");
-        }
+        validateUpload(request, MAX_FILE_SIZE);
 
-        // The UUID keeps files with the same name from overwriting each other.
-        String key = UPLOAD_PREFIX + UUID.randomUUID() + "/" + toSafeFileName(request.fileName());
+        String key = createKey(request.fileName());
 
         // S3 rejects the upload if its type or size differs from what is signed here.
         PresignedPutObjectRequest presigned = presigner.presignPutObject(presign -> presign
@@ -168,6 +276,47 @@ public class UserFilesController {
         // S3 goes first: if it fails, the file stays in the list and the delete can be retried.
         s3.deleteObject(delete -> delete.bucket(bucketName).key(key));
         files.deleteByS3Key(key);
+    }
+
+    private static void validateUpload(UploadUrlRequest request, long maxSize) {
+        if (request.fileName() == null || request.fileName().isBlank()
+                || request.contentType() == null || request.contentType().isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File name and content type are required");
+        }
+        if (request.fileName().length() > MAX_TEXT_LENGTH || request.contentType().length() > MAX_TEXT_LENGTH) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File name or content type is too long");
+        }
+        if (request.size() <= 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File is empty");
+        }
+        if (request.size() > maxSize) {
+            throw new ResponseStatusException(HttpStatus.CONTENT_TOO_LARGE,
+                "File must be " + maxSize / (1024 * 1024) + "MB or less");
+        }
+    }
+
+    // The UUID keeps files with the same name from overwriting each other.
+    private static String createKey(String fileName) {
+        return UPLOAD_PREFIX + UUID.randomUUID() + "/" + toSafeFileName(fileName);
+    }
+
+    private static void requireUnfinishedMultipart(FileRecord file) {
+        if (file.getUploadId() == null || file.isUploaded()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "File is not in multipart upload state");
+        }
+    }
+
+    // Rounds up, so a smaller last part is counted too.
+    private static int partCount(FileRecord file) {
+        return (int) ((file.getSize() + PART_SIZE - 1) / PART_SIZE);
+    }
+
+    // S3 returns at most 1,000 parts at a time. The size limit keeps uploads far below that.
+    private List<Part> listUploadedParts(FileRecord file) {
+        return s3.listParts(list -> list
+            .bucket(bucketName)
+            .key(file.getS3Key())
+            .uploadId(file.getUploadId())).parts();
     }
 
     private HeadObjectResponse findUploadInS3(String key) {

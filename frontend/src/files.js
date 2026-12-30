@@ -26,6 +26,11 @@ export function getKind(name) {
   return kindOf[getExtension(name)] ?? 'other';
 }
 
+// Files the viewer can try to show.
+export function canView(name) {
+  return ['image', 'media'].includes(getKind(name));
+}
+
 export function isVideo(name) {
   return ['mp4', 'mov', 'webm', 'mkv', 'avi'].includes(getExtension(name));
 }

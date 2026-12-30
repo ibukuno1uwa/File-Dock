@@ -6,6 +6,8 @@ const paths = {
   upload: ['M12 16V4M7 9l5-5 5 5', 'M4 16v4h16v-4'],
   download: ['M12 4v11M7 11l5 5 5-5M4 20h16'],
   delete: ['M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13'],
+  play: ['M8 5l11 7-11 7z'],
+  expand: ['M4 10V4h6M20 14v6h-6M4 4l6 6M20 20l-6-6'],
   close: ['M6 6l12 12M18 6L6 18'],
   check: ['M5 12l5 5 9-10'],
   retry: ['M20 12a8 8 0 1 1-2.5-5.8M20 3v5h-5'],
@@ -67,7 +69,7 @@ export function Logo() {
         <path fill="#fff" d="M7 9h16v8H7z" />
         <path fill="#0f8a77" d="M3 13h24v10a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z" />
       </svg>
-      <span>File Storage</span>
+      <span>File Dock</span>
     </div>
   );
 }

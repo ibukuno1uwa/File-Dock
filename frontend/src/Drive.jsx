@@ -2,10 +2,11 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { deleteFile, getFileUrl, listFiles } from './api.js';
 import { Card, Details, FileList } from './FileViews.jsx';
-import { getKind, kinds, sortFiles } from './files.js';
+import { canView, getKind, kinds, sortFiles } from './files.js';
 import { FileIcon, Icon, IconButton, Logo } from './icons.jsx';
 import { Sidebar } from './Sidebar.jsx';
 import { useUploads } from './useUploads.js';
+import { Viewer } from './Viewer.jsx';
 
 const undoTime = 5000;
 const recentCount = 5;
@@ -65,6 +66,7 @@ export function Drive({ user, onLogOut }) {
   const [query, setQuery] = useState('');
   const [selected, setSelected] = useState(new Set());
   const [openKey, setOpenKey] = useState(null);
+  const [viewed, setViewed] = useState(null);
   const [freshKey, setFreshKey] = useState(null);
   const [notice, setNotice] = useState({ text: '', visible: false });
   const [dropping, setDropping] = useState(false);
@@ -236,6 +238,13 @@ export function Drive({ user, onLogOut }) {
     });
   }
 
+  function viewFile(file, event) {
+    // Quick clicks on a checkbox or a button inside the row are not a request to open the file.
+    if (event?.target.closest('.ck, .acts')) return;
+    setOpenKey(file.key);
+    if (canView(file.name)) setViewed(file);
+  }
+
   function chooseTab(nextTab) {
     animate(() => {
       setTab(nextTab);
@@ -330,7 +339,7 @@ export function Drive({ user, onLogOut }) {
         {files && !error && shown.length === 0 && (
           <div className="empty">
             <b>{search ? 'No matches' : 'Nothing here yet'}</b>
-            {search ? 'Try a different name.' : 'Drop files here or press Upload. Each can be up to 10 MB.'}
+            {search ? 'Try a different name.' : 'Drop files here or press Upload. Each can be up to 100 MB.'}
           </div>
         )}
         {shown.length > 0 && (
@@ -340,7 +349,7 @@ export function Drive({ user, onLogOut }) {
                 <h2 className="sec">Recent</h2>
                 <div className="rec">
                   {sortFiles(allFiles, { by: 'uploadedAt', descending: true }).slice(0, recentCount).map((file) => (
-                    <Card key={file.key} file={file} on={openKey === file.key} onOpen={open} />
+                    <Card key={file.key} file={file} on={openKey === file.key} onOpen={open} onView={viewFile} />
                   ))}
                 </div>
               </>
@@ -355,6 +364,7 @@ export function Drive({ user, onLogOut }) {
               freshKey={freshKey}
               onOpen={open}
               onToggle={toggle}
+              onView={viewFile}
               onDownload={download}
               onDelete={remove}
             />
@@ -365,10 +375,12 @@ export function Drive({ user, onLogOut }) {
       <Details
         file={allFiles.find((file) => file.key === openKey)}
         onClose={() => setOpenKey(null)}
+        onView={viewFile}
         onDownload={download}
         onDelete={remove}
       />
 
+      {viewed && <Viewer key={viewed.key} file={viewed} onClose={() => setViewed(null)} onDownload={download} />}
       <div className={dropping ? 'drop on' : 'drop'} aria-hidden="true"><span>Drop files to upload</span></div>
       <UploadTray uploads={uploads} busy={busy} onRetry={retry} onDismiss={dismiss} />
       <div className={notice.visible ? 'bar on' : 'bar'}>

@@ -64,19 +64,15 @@ sequenceDiagram
     A-->>B: The finished file
 ```
 
-## Problems worth solving
+## Implementation notes
 
-**Trusting S3 instead of the browser.** The browser can be wrong about what it sent, or be tampered with. Before joining a file, the backend asks S3 which parts it has and refuses if any are missing. If the server stops between joining the parts and saving to the database, finishing again picks up where it left off.
+- **Multipart uploads:** before joining a file, the backend asks S3 which parts it received, and refuses if any are missing.
+- **Storage limit:** the check locks the user's row in the database, so simultaneous uploads can't go over 500 MB together. ([StorageLimit.java](backend/cloudstoragesystem/src/main/java/com/cloudstoragesystem/data/StorageLimit.java))
+- **Video playback:** links to S3 expire after five minutes. If one expires during a video, the player gets a new one and continues from the same position. ([Viewer.jsx](frontend/src/Viewer.jsx))
+- **Login limit:** 10 failed logins for an account from the same IP address block more attempts from that address for up to 15 minutes. ([LoginLimitFilter.java](backend/cloudstoragesystem/src/main/java/com/cloudstoragesystem/auth/LoginLimitFilter.java))
+- **AWS access:** the server uses an IAM role limited to this app's bucket, so no AWS keys are stored on it. ([role-policy.json](deploy/aws/role-policy.json))
 
-**Two uploads racing for the last free space.** If two uploads check the storage limit at the same moment, both can see enough room and both get in. Each check now locks that user's database row, so uploads by the same user take turns. A test starts ten 100 MB uploads together and expects exactly five to be accepted. See [StorageLimit.java](backend/cloudstoragesystem/src/main/java/com/cloudstoragesystem/data/StorageLimit.java).
-
-**Links that expire in the middle of a video.** The player fetches a new link and carries on from the same second. See [Viewer.jsx](frontend/src/Viewer.jsx).
-
-**Slowing down password guessing without locking people out.** Failed logins are counted for each account and network address together, so someone guessing a password elsewhere cannot lock out its owner. See [LoginLimitFilter.java](backend/cloudstoragesystem/src/main/java/com/cloudstoragesystem/auth/LoginLimitFilter.java).
-
-**No AWS keys on the server.** The server uses an IAM role that can only reach this app's bucket, and [the policy](deploy/aws/role-policy.json) lists just the actions it needs.
-
-## Run it yourself
+## Running locally
 
 You need Java 25, Node.js, PostgreSQL, and an S3 bucket with AWS credentials that can use it.
 
@@ -113,9 +109,3 @@ The 38 tests cover accounts, uploads, storage limits and keeping users' files ap
 ## Deployment
 
 [setup.sh](deploy/server/setup.sh) prepares a new Ubuntu server. After that, [deploy.ps1](deploy/deploy.ps1) runs the tests, builds the app and puts it online. If a new version does not start, the previous one is restored. The database is backed up to S3 every day and kept for 14 days.
-
-## What's next
-
-- Thumbnails for photos and videos
-- Folders
-- Password reset
